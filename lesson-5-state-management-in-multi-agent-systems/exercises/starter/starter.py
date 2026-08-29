@@ -126,7 +126,17 @@ def purchase_fruit(user_id: str, fruit_name: str, quantity: int) -> str:
         A confirmation message with purchase details.
     """
     # TODO: Implement purchase recording with timestamps and pricing
-    pass
+    user_state = user_states.get(user_id,{"preferences":[], "purchases":[]})
+
+    price = fruit_data.get(fruit_name, {}).get("price", 0)
+    total_price = price * quantity
+    timestamp = datetime.now()
+    print (f"Tina  - purchase state before adding {user_states}")
+    purchase =  {"fruit_name": fruit_name, "quantity": quantity, "timestamp": timestamp, "price":total_price}
+    user_state["purchases"].append(purchase)
+    user_state[user_id]=user_state
+    print (f"Tina  - purchase state after adding {user_states}")
+    return user_state["purchases"]
 
 @tool
 def get_purchase_history(user_id: str) -> List[Dict]:
@@ -158,7 +168,20 @@ def get_purchase_summary(user_id: str) -> Dict:
         and most purchased fruit.
     """
     # TODO: Implement purchase summary calculation
-    pass
+    #First get user_ids all purchases, get sum all prices and count of transactions, and most purchased fruit
+    purchase_history = get_purchase_history(user_id)    
+    total_spent = sum(purchase['price'] for purchase in purchase_history)
+    transaction_count = len(purchase_history)
+    most_purchased_fruit = max(purchase_history, key=lambda x: x['quantity'])
+    
+    # Create a summary dict
+    summary={
+        "most purchased fruit":most_purchased_fruit,
+        "count of transations":transaction_count,
+        "sum of all prices":total_spent
+    }
+    print (f"Tina has added summary ! : {purchase_history}{summary}")
+    return summary
 
 # Specialized agents with real responsibilities
 
@@ -189,7 +212,7 @@ class PurchaseAgent(ToolCallingAgent):
     
     def __init__(self, model: OpenAIServerModel):
         super().__init__(
-            tools=[purchase_fruit, get_purchase_history],  # TODO: Add get_purchase_summary
+            tools=[purchase_fruit, get_purchase_history,get_purchase_summary],  # TODO: Add get_purchase_summary
             model=model,
             name="purchase_agent",
             description="Handles fruit purchases, purchase history, and purchase summaries.",
@@ -255,6 +278,8 @@ class Orchestrator(ToolCallingAgent):
                 return self.purchases.run(f"Record purchase for user {user_id}: {quantity} {fruit_name}")
             elif action == "history":
                 return self.purchases.run(f"Get purchase history for user {user_id}")
+            elif action == "summary":
+                return self.purchases.run(f"Get Purchase summary for user {user_id}")
             # TODO: Add support for action == "summary"
             return "Invalid purchase action"
 
@@ -320,13 +345,13 @@ def run_demo():
     print("\n--- First Session ---")
     
     messages = [
-        "Hi! What kind of fruits do you have?",
-        "Tell me about lulo.",
+        #"Hi! What kind of fruits do you have?",
+        #"Tell me about lulo.",
         "I'd like to buy 3 lulos please.",
         "I also want to try mango. Can I buy 2 mangos?",
-        "What's my purchase history so far?",
+        #"What's my purchase so far?",
         "Can you give me a summary of my purchases?",
-        "Thank you! I'll come back later."
+        #"Thank you! I'll come back later."
     ]
     
     for message in messages:
@@ -339,9 +364,9 @@ def run_demo():
     
     new_messages = [
         "Hello again! I'd like to see my purchase history.",
-        "Great! I'd like to buy 4 granadillas.",
+        #"Great! I'd like to buy 4 granadillas.",
         "Can you give me an updated summary of all my purchases?",
-        "Thank you for your help!"
+        #"Thank you for your help!"
     ]
     
     for message in new_messages:
