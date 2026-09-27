@@ -126,15 +126,17 @@ def purchase_fruit(user_id: str, fruit_name: str, quantity: int) -> str:
         A confirmation message with purchase details.
     """
     # TODO: Implement purchase recording with timestamps and pricing
-    user_state = user_states.get(user_id,{"preferences":[], "purchases":[]})
-
+    if user_id not in user_states:
+        user_states[user_id]={"preferences":[],"purchases":[]}
+    user_state = user_state[user_id]
+    
     price = fruit_data.get(fruit_name, {}).get("price", 0)
     total_price = price * quantity
     timestamp = datetime.now()
     print (f"Tina  - purchase state before adding {user_states}")
     purchase =  {"fruit_name": fruit_name, "quantity": quantity, "timestamp": timestamp, "price":total_price}
     user_state["purchases"].append(purchase)
-    user_state[user_id]=user_state
+    #user_state[user_id]=user_state
     print (f"Tina  - purchase state after adding {user_states}")
     return user_state["purchases"]
 

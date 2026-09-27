@@ -21,6 +21,7 @@ import json
 from datetime import datetime, timedelta
 import random
 from dataclasses import dataclass, field, asdict
+import traceback
 
 from smolagents import (
     ToolCallingAgent,
@@ -97,13 +98,20 @@ def check_pasta_recipe(pasta_shape: str) -> Dict[str, float]:
     """
     Check what ingredients are needed for a specific pasta shape.
     Returns a dictionary of ingredients and amounts needed per kg of pasta.
+
+    Args:
+        pasta_shape: Name of the pasta shape to check.
+
+    Returns:
+        Dictionary of ingredients and amounts needed per kg of pasta.
     """
+
     if pasta_shape in factory_state.pasta_recipes:
         return factory_state.pasta_recipes[pasta_shape]
     elif pasta_shape in factory_state.custom_recipes:
         return factory_state.custom_recipes[pasta_shape]
     return {}
-
+            
 @tool
 def check_inventory() -> Dict[str, float]:
     """Check current inventory levels of all ingredients."""
@@ -154,6 +162,12 @@ def check_production_capacity(days_ahead: int = 7) -> Dict[str, Any]:
     """
     Check the current production capacity and queue for the next X days.
     Returns information about queue size and estimated completion times.
+
+    Args:
+        days_ahead: Number of days to check
+
+    Returns:
+        Information about queue size and estimated completion times
     """
     queue_size = len(factory_state.production_queue)
     
@@ -207,7 +221,59 @@ def add_to_production_queue(
     # 4. Calculate estimated delivery date based on priority and production capacity
     # 5. Update inventory by subtracting required ingredients
     # 6. Return success status with delivery date
-    pass
+    recipe = check_pasta_recipe(pasta_shape)
+    if not recipe:
+        return {
+            "success":False,
+            "message": f"Pasta shape {pasta_shape} not found. Cannot add to production queue."
+        }
+    #Calculate required Ingredients
+    required_ingredients = {}
+    for ingredient, amount in recipe.items():
+        required_ingredients[ingredient] = amount * quantity
+    
+    #Check if we have enough inventory
+    for ingredient, required_amount in required_ingredients.items():
+        if ingredient not in factory_state.inventory or required_amount > factory_state.inventory[ingredient]:
+            return {
+                "success": False,
+                "message": f"Not enough {ingredient} in inventory. Required: {required_amount}, Available: {factory_state.inventory.get(ingredient, 0)}"
+            }
+    #Calculate Estimated Delivery Date
+    production_days = quantity / 10.0 
+    if priority ==2:
+        production_days *= 0.7
+    elif priority == 3:
+        production_days *=0.4 
+
+    capacity_info = check_production_capacity()
+    days_to_add = max(1, production_days - capacity_info["days_to_complete_current_queue"])
+    estimated_delivery_date = (datetime.now() + timedelta(days=production_days)).strftime('%Y-%m-%d')  
+    
+
+    #create pastaorder object
+    pasta_order = PastaOrder(
+        order_id=order_id,
+        pasta_shape=pasta_shape,
+        quantity=quantity,
+        priority=priority,
+        customer_notes=customer_notes,
+        estimated_delivery_date=estimated_delivery_date
+    )
+    #add to production queue
+    factory_state.production_queue.append(pasta_order)
+
+    #update inventory 
+    for ingredient, amount in required_ingredients.items():
+        factory_state.inventory[ingredient] -= amount
+
+    return {
+        "success": True,
+        "message": f"Pasta order {order_id} has been added to the production queue.",
+        "estimated_delivery_date": estimated_delivery_date,
+        "priority":priority
+    }
+
 
 @tool
 def create_custom_pasta_recipe(
@@ -230,8 +296,34 @@ def create_custom_pasta_recipe(
     # 3. Add the custom recipe to factory_state.custom_recipes
     # 4. Update factory_state.known_pasta_shapes using update_known_pasta_shapes()
     # 5. Return success status with recipe details
-    pass
+    
+    #If ingredient from ingredients exists in factory_state.inventory, continue, else return error
+    for ingredient in ingredients.keys():
+        if ingredient not in factory_state.inventory:
+            return {
+                "success": False,
+                "message": f"Ingredient {ingredient} does not exist in factory_state.inventory"
+            }
+        else:
+            #Check if recipe name already exists
+            if pasta_name in factory_state.custom_recipes:
+                return {
+                    "success": True,
+                    "message": f"Recipe {pasta_name} already exists in factory_state.custom_recipes"
+                }
+            else:
+                #Add the custom recipe to factory_state.custom_recipes
+                factory_state.custom_recipes[pasta_name] = ingredients
+                factory_state.update_known_pasta_shapes()
 
+                #Return success status with recipe details
+                return {
+                    "success": True,
+                    "message": f"Recipe {pasta_name} created successfully",
+                    "recipe": factory_state.custom_recipes[pasta_name]
+                }
+
+    
 @tool
 def prioritize_order(order_id: str, new_priority: int) -> Dict[str, Any]:
     """
@@ -250,7 +342,30 @@ def prioritize_order(order_id: str, new_priority: int) -> Dict[str, Any]:
     # 3. Update the order's priority
     # 4. Recalculate estimated delivery date based on new priority
     # 5. Return success status with new delivery date
-    pass
+    if new_priority in [1, 2, 3]:
+        #Find the order in factory_state.production_queue
+        for order in factory_state.production_queue:
+            if order.order_id == order_id:
+                #Update the order's priority
+                order.priority = new_priority
+                #Recalculate estimated delivery date based on new priority
+                production_days = order.quantity / 10.0 
+                if order.priority ==2:
+                    production_days *=0.7
+                elif order.priority == 3:
+                    production_days *=0.4 
+                estimated_delivery_date = (datetime.now() + timedelta(days=production_days)).strftime('%Y-%m-%d')  
+                order.estimated_delivery_date = estimated_delivery_date
+                #Return success status with new delivery date
+                return {
+                    "success": True,
+                    "message": f"Order {order_id} priority updated successfully",
+                    "estimated_delivery_date": estimated_delivery_date
+                }
+        return {
+            "success": False,
+            "message": f"Order {order_id} not found in production queue."
+        }
 
 # ======= Agents =======
 
@@ -294,10 +409,10 @@ class CustomPastaDesignerAgent(ToolCallingAgent):
     def __init__(self, model):
         # TODO: Initialize with appropriate tools for custom pasta design
         super().__init__(
-            tools=[],  # TODO: Add check_inventory, create_custom_pasta_recipe
+            tools=[check_inventory,create_custom_pasta_recipe],  # TODO: Add check_inventory, create_custom_pasta_recipe
             model=model,
             name="pasta_designer",
-            description="TODO: Add description for custom pasta design specialist.",
+            description="Create a custom pasta with given ingredients and quantity and customer requirements",
         )
 
 # ======= Orchestrator =======
@@ -310,10 +425,10 @@ class Orchestrator(ToolCallingAgent):
         self.model = model
         
         # TODO: Initialize specialized agents
-        # self.order_processor = OrderProcessorAgent(model)
-        # self.inventory_manager = InventoryManagerAgent(model)
-        # self.production_manager = ProductionManagerAgent(model)
-        # self.pasta_designer = CustomPastaDesignerAgent(model)
+        self.order_processor = OrderProcessorAgent(model)
+        self.inventory_manager = InventoryManagerAgent(model)
+        self.production_manager = ProductionManagerAgent(model)
+        self.pasta_designer = CustomPastaDesignerAgent(model)
 
         # TODO: Create coordination tools that route requests to different agents
         @tool
@@ -327,7 +442,14 @@ class Orchestrator(ToolCallingAgent):
                 Processed order information with pasta shape and quantity
             """
             # TODO: Route this request to the OrderProcessorAgent
-            pass
+            return self.order_processor.run(f"""
+            The customer request {customer_request}.
+            Identify what customer is asking:
+            1. Check for pasta shape using check_pasta_recipe tool. 
+            2. How much quantity is asked in kg.
+            
+            """)
+        
 
         @tool
         def manage_inventory(order_details: str) -> str:
@@ -340,7 +462,12 @@ class Orchestrator(ToolCallingAgent):
                 Inventory management result
             """
             # TODO: Route this request to the InventoryManagerAgent
-            pass
+            return self.inventory_manager.run(f"""
+            Order details {order_details}.
+            1. check_pasta_recipe to confirm the inventory requirement.
+            2. check_inventory to confirm the availability of ingredients. 
+            3. if ingredients are not available, update_inventory to add missing ingredients.
+            """)
 
         @tool
         def schedule_production(order_info: str, priority: int = 1) -> str:
@@ -354,7 +481,14 @@ class Orchestrator(ToolCallingAgent):
                 Production scheduling result with delivery date
             """
             # TODO: Route this request to the ProductionManagerAgent
-            pass
+            return self.production_manager.run(f"""
+            Order details {order_info}.
+            Priority {priority}
+            1. Check production queue using check_production_capacity tool.
+            2. If production capacity is available, use priority to priortize the order.
+            3. Calculate delivery date based on priority.
+            4. Provide order status and delivery estimater to customer.
+            """)
 
         @tool
         def design_custom_pasta(customer_request: str) -> str:
@@ -367,16 +501,28 @@ class Orchestrator(ToolCallingAgent):
                 Custom pasta design result
             """
             # TODO: Route this request to the CustomPastaDesignerAgent
-            pass
+            return self.pasta_designer.run(f"""
+            Customer Request: {customer_request}
+            
+            1. Check the inventory to ensure all ingredients and quantity is available.
+            2. If not available, update_inventory to add the missing ingredients.
+            3. If ingredients are available, create_custom_pasta_recipe to design a custom pasta recipe.  
+            """)
 
         super().__init__(
-            tools=[],  # TODO: Add the coordination tools
+            tools=[process_order_info, manage_inventory, schedule_production, design_custom_pasta],  # TODO: Add the coordination tools
             model=model,
             name="orchestrator",
             description="""
-            TODO: Add description for orchestrating the pasta factory system
-            by coordinating between specialized agents for order processing,
+            You coordinate between the order processing,
             inventory management, production scheduling, and custom pasta design.
+            
+            For customer orders, follow this workflow:
+            1. Use process_order_info to understand what the customer wants
+            2. Use manage_inventory to check and reserve ingredients
+            3. Use schedule_production to add to queue and get delivery date
+            4. Use design_custom_pasta to check inventory and create a custom pasta recipe if needed.
+            Always provide clear responses to customers about their order status.
             """,
         )
         
@@ -389,35 +535,61 @@ class Orchestrator(ToolCallingAgent):
         # 2. Determine priority from customer language
         # 3. Use coordination tools to process through appropriate agents
         # 4. Return comprehensive response to customer
-        pass
-
+            
+        try:
+            print("\n--- Processing New Order ---")
+            
+            # Use the orchestrator's own coordination workflow
+            context = f"""
+            Customer request: "{customer_request}"
+            
+            Process this order by coordinating with our specialized agents:
+            1. First process the order information to understand if it is a custom pasta request using check_pasta_recipe tool.
+            2. If it is a custom pasta request, use the pasta_designer agent to design a custom pasta recipe.
+            3. If it is a standard pasta request, use the order_processor agent to process the order.
+            4. Identify the order priority from the customer language "normal" is 1, "rush" means 2, "emergency" 3.
+            5. Check and Manage inventory to ensure we can fulfill it.
+            6. Schedule production using schedule_production tool and provide delivery date to customer.
+      
+            If at any step we cannot fulfill the order, explain why to the customer.
+            """
+            
+            return self.run(context)
+            
+        except Exception as e:
+            print(f"Error processing order: {str(e)}")
+            print(traceback.format_exc())
+            return "I'm sorry, we encountered an error processing your order. Please try again or contact customer service."
+            
 # ======= Main Demo =======
 
 def run_demo():
     """Run a demonstration of the pasta factory system."""
     # TODO: Create orchestrator and test the multi-agent coordination
     # orchestrator = Orchestrator(model)
-    
+    orchestrator= Orchestrator(model)
+
     print("Welcome to the Pasta Factory Multi-Agent System!")
     print("Initial Factory State:", json.dumps(factory_state.to_dict(), indent=2))
     
     orders = [
         "I'd like to order 2kg of spaghetti please. When can I get it?",
-        "I need a custom pasta with extra semolina and no eggs. Can you make that?",
-        "Rush order! We need 5kg of fettuccine for a catering event tomorrow!",
+        #"I need a custom pasta with extra semolina and no eggs. Can you make that?",
+        #"Rush order! We need 5kg of fettuccine for a catering event tomorrow!",
     ]
     
     for i, order in enumerate(orders):
         print(f"\n--- Processing Order {i+1} ---")
         print(f"Customer: {order}")
         
-        # response = orchestrator.process_order(order)
-        # print(f"Factory: {response}")
-        print("Factory: [TODO: Implement orchestrator.process_order]")
-        
+        response = orchestrator.process_order(order)
+        print(f"Factory: {response}")
+      
     print("\n--- Final Factory State ---")
     print(json.dumps(factory_state.to_dict(), indent=2))
     print("\nDemo complete! This demonstrates multi-agent coordination with shared state management.")
+
+    
 
 if __name__ == "__main__":
     run_demo()
