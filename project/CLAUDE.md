@@ -51,44 +51,37 @@ You are a mentor and pair programmer, not a code generator.
 10. If I say "just write it", you may write the code, but still explain it
     afterwards so I can describe it in my report.
 
-## Architecture (agreed design)
+## Architecture (agreed design, simplified 2026-12-20)
 
 Hub-and-spoke: the Orchestrator is the only component that talks to the customer
 and the only one that decides the order of steps. Agents never call each other.
+Each customer request is handled in one go: quote and sell, then reply once
+(the test loop sends one message per customer, so there is no accept/reject).
 
-| Agent | Owns | Does not do |
-|---|---|---|
-| Orchestrator | Interprets the inquiry (items, quantities, fulfillment date), sequences the flow, handles accept/reject, talks to the customer | Access the database directly; compute prices, stock, or delivery dates |
-| Inventory | Stock check, reserve (3-day hold), release, deduct, restock, supplier lead time, delivery date | Pricing, quotes, order records |
-| Quote | Past-quote lookup, pricing and discount reasoning, quote text, saves quote with delivery date and 3-day expiry | Touch stock, create orders, compute delivery dates |
-| Sales | Create order, arrange delivery using the date stored in the quote, confirmation text | Change stock, compute or change dates, set prices |
+| Agent | Owns | Tools (starter helper used) | Does not do |
+|---|---|---|---|
+| Orchestrator | Pulls items, quantities, request date and needed-by date out of the request; sequences the flow; writes the customer reply | The three worker agents | Access the database directly; compute prices, stock, or delivery dates |
+| Inventory | Item-name matching, stock check, delivery date, restock | `check_stock` (`get_stock_level`), `get_inventory_snapshot` (`get_all_inventory`), `list_carried_items`, `get_delivery_date` (`get_supplier_delivery_date`), `restock_if_needed` (`create_transaction`, `get_cash_balance`) | Pricing, order records |
+| Quote | Past-quote lookup, discount choice, quote text | `search_past_quotes` (`search_quote_history`), `calculate_quote` | Touch stock, record sales |
+| Sales | Records the sale, reports the financial position | `create_order` (`create_transaction`), `get_financial_summary` (`generate_financial_report`) | Change prices or dates |
 
-The scheduled expiry job is plain code, not an agent. It finds quotes past their
-hold date, marks them expired, and passes them to the Orchestrator, which tells
-Inventory to release the hold.
+Dropped for simplicity (listed as future improvements in the report): 3-day stock
+holds, saved quotes with expiry, accept/reject, the scheduled expiry job.
 
 ## Flow (steps referenced by the diagram)
 
-1. Customer sends an inquiry to the Orchestrator.
-2. Orchestrator interprets it and sends items, quantities, fulfillment date to Inventory.
-3. Inventory checks stock and returns stock levels, delivery date, hold ID, hold expiry.
-   (If stock is Low it asks the supplier for a lead time; it holds stock for 3 days
-   and flags when the delivery date is later than the requested date.)
-4. Orchestrator sends customer ID, items, quantities, delivery date, hold ID to Quote.
-5. Quote generates the quote (stating the delivery date), saves it with date and
-   expiry, returns quote text and quote ID.
-6. Orchestrator sends the quote to the customer.
-7. Customer accepts or rejects.
-8. Orchestrator acts on the reply:
-   1. Accept: check the quote has not expired, then call Sales with the quote ID.
-      If expired, restart from step 2.
-   2. Reject: call Inventory to release the hold.
-   3. No reply: the scheduled expiry job marks the quote expired; the Orchestrator
-      calls Inventory to release the hold.
-9. Sales creates the order, arranges delivery with the date in the quote, returns
-   order ID and confirmation text.
-10. Orchestrator calls Inventory to deduct stock and restock if needed.
-11. Orchestrator sends the confirmation to the customer.
+1. Customer sends a request (with its date) to the Orchestrator.
+2. Orchestrator sends the items, quantities, request date and needed-by date to Inventory.
+3. Inventory matches item names, checks stock and returns stock and delivery date per
+   item (flags items that are late or not carried).
+4. Orchestrator sends the items Inventory can supply to Quote.
+5. Quote checks past quotes, picks a discount, and `calculate_quote` computes the total;
+   returns the quote text and line prices.
+6. Orchestrator sends the priced lines to Sales.
+7. Sales records one sale per item and returns a confirmation and the new cash balance.
+8. Orchestrator asks Inventory to restock any sold item that fell below its minimum.
+9. Orchestrator replies to the customer with the quote, delivery dates and confirmation
+   (or explains what we can't supply).
 
 ## Design principles (apply these when we write code)
 
@@ -97,9 +90,8 @@ Inventory to release the hold.
   logic** (stock math, totals, validation, cash checks, database updates).
 - The LLM chooses the discount rate; a function computes the total.
 - Guardrails live in code, not prompts: never promise stock that does not exist,
-  never quote below the minimum margin, never let cash go negative on a restock.
-- The Inventory agent is the single source of delivery dates. The Sales agent only
-  reads the date from the quote.
+  never discount more than 15%, never let cash go negative on a restock.
+- The Inventory agent is the single source of delivery dates.
 - Treat past quotes as evidence, not truth. Anchor prices to current catalog
   prices plus the discount policy.
 - Each agent gets only the tools it needs.

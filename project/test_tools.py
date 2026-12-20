@@ -9,8 +9,6 @@ from project_starter import (
     check_stock,
     list_carried_items,
     get_delivery_date,
-    reserve_stock,
-    release_hold,
 )
 
 
@@ -22,26 +20,11 @@ def test_database_setup():
     # 1. Which tables exist?
     tables = pd.read_sql("SELECT name FROM sqlite_master WHERE type='table'", db_engine)
     print("Tables:", list(tables["name"]))
-    assert "holds" in list(tables["name"])
-    assert "customer_quotes" in list(tables["name"])
-    assert "quote_items" in list(tables["name"])
-
-    # 1b. The new holds table: which columns, and is it empty?
-    holds = pd.read_sql("SELECT * FROM holds", db_engine)
-    print("Holds columns:", list(holds.columns), "| rows:", len(holds))
 
     # 2. Which items do we actually carry?
     inventory = pd.read_sql("SELECT * FROM inventory", db_engine)
     print(f"\nItems carried: {len(inventory)}")
     print(inventory.to_string(index=False))
-
-    # 1c. The new customer_quotes table: which columns, and is it empty?
-    customer_quotes = pd.read_sql("SELECT * FROM customer_quotes", db_engine)
-    print("customer_quotes columns:", list(customer_quotes.columns), "| rows:", len(customer_quotes))
-
-    # 1d. The new quote_items table: which columns, and is it empty?
-    quote_items = pd.read_sql("SELECT * FROM quote_items", db_engine)
-    print("quote_items columns:", list(quote_items.columns), "| rows:", len(quote_items))
 
 
 def test_check_stock():
@@ -108,97 +91,6 @@ def test_get_delivery_date():
     print("Glitter paper:", g)
     assert g["delivery_date"] is None
 
-    print("All checks passed.")
-
-
-def test_holds_reduce_availability():
-    """Customer X has 200 A4 sheets on hold. Customer Y should only see 72 free."""
-    print("\n=== Test: holds reduce availability ===")
-    init_database(db_engine)
-
-    # Put a hold in by hand (reserve_stock will do this for us later)
-    pd.DataFrame([{
-        "hold_id": 1, "item_name": "A4 paper", "quantity": 200,
-        "hold_date": "2025-04-01", "hold_until": "2025-04-04", "status": "active",
-    }]).to_sql("holds", db_engine, if_exists="append", index=False)
-
-    y = check_stock("A4 paper", "2025-04-01")
-    print("Customer Y sees:", y)
-    assert y["stock"] == 272 and y["held"] == 200 and y["available"] == 72
-
-    # Customer Y wants 200: short 128 -> supplier, 4 days
-    d = get_delivery_date("A4 paper", "2025-04-01", 200, "2025-04-15")
-    print("Customer Y delivery:", d)
-    assert d["delivery_date"] == "2025-04-05"
-
-    # After the hold ends (Apr 4), all 272 are free again
-    later = check_stock("A4 paper", "2025-04-05")
-    print("On Apr 5 (hold over):", later)
-    assert later["available"] == 272
-
-    print("All checks passed.")
-
-
-def test_reserve_stock():
-    """Customer X holds 200 A4; Customer Y then gets only the 72 left."""
-    print("\n=== Test: reserve_stock ===")
-    init_database(db_engine)
-
-    # Customer X: 200 A4 paper + 100 Cardstock + 50 Glitter paper (not carried)
-    x = reserve_stock([
-        {"item_name": "A4 paper", "quantity": 200},
-        {"item_name": "Cardstock", "quantity": 100},
-        {"item_name": "Glitter paper", "quantity": 50},
-    ], "2025-04-01")
-    print("Customer X:", x)
-    assert x["hold_id"] == 1 and x["hold_until"] == "2025-04-04"
-
-    # Customer Y: 200 A4 paper, but only 72 are free
-    y = reserve_stock([{"item_name": "A4 paper", "quantity": 200}], "2025-04-01")
-    print("Customer Y:", y)
-    assert y["hold_id"] == 2 and y["items"][0]["held"] == 72
-
-    # Customer Z: A4 paper, nothing left to hold
-    z = reserve_stock([{"item_name": "A4 paper", "quantity": 10}], "2025-04-01")
-    print("Customer Z:", z)
-    assert z["hold_id"] is None
-
-    print("\nHolds table now:")
-    print(pd.read_sql("SELECT * FROM holds", db_engine).to_string(index=False))
-    print("All checks passed.")
-
-
-def test_release_hold():
-    """Customer X rejects: their sheets become free, and hold IDs are never reused."""
-    print("\n=== Test: release_hold ===")
-    init_database(db_engine)
-
-    reserve_stock([{"item_name": "A4 paper", "quantity": 200},
-                   {"item_name": "Cardstock", "quantity": 100}], "2025-04-01")   # hold 1
-    reserve_stock([{"item_name": "A4 paper", "quantity": 72}], "2025-04-01")     # hold 2
-    print("Before release:", check_stock("A4 paper", "2025-04-01"))
-
-    # Customer X (hold 1) rejects
-    r = release_hold(1)
-    print("Release hold 1:", r)
-    assert r["released_rows"] == 2
-
-    after = check_stock("A4 paper", "2025-04-01")
-    print("After release: ", after)
-    assert after["held"] == 72 and after["available"] == 200
-
-    # Releasing again does nothing
-    again = release_hold(1)
-    print("Release hold 1 again:", again)
-    assert again["released_rows"] == 0
-
-    # The next hold gets a new ID (3), not a reused one
-    new = reserve_stock([{"item_name": "A4 paper", "quantity": 10}], "2025-04-02")
-    print("Next hold ID:", new["hold_id"])
-    assert new["hold_id"] == 3
-
-    print("\nHolds table now:")
-    print(pd.read_sql("SELECT * FROM holds", db_engine).to_string(index=False))
     print("All checks passed.")
 
 
@@ -279,8 +171,5 @@ if __name__ == "__main__":
     test_check_stock()
     test_list_carried_items()
     test_get_delivery_date()
-    test_holds_reduce_availability()
-    test_reserve_stock()
-    test_release_hold()
     test_restock_if_needed()
     test_calculate_quote()

@@ -296,3 +296,43 @@
 **Next step:**
 - `calculate_quote`: LLM picks the discount rate, code computes line prices and total, with a
   maximum-discount guardrail.
+
+### Design simplified to fit the rubric (2026-12-20)
+**What we did:**
+- Built `calculate_quote`: discount capped at 15% (cap, not refuse), and the result says
+  `capped: True` so the quote can be honest about it.
+- Committed the full design first (commit `3af2dcd`), then removed what the rubric doesn't need.
+
+**Why we simplified:**
+- The rubric asks for: an Orchestrator plus Inventory, Quote and Sales agents matching the
+  diagram; smolagents tools; and all 7 starter helpers used in at least one tool.
+- The test loop sends **one message per customer**, so there is no chance to accept or reject.
+  Each request is "quote and sell in one go".
+
+**Removed (kept in git history, listed as future improvements in the report):**
+- Tables `holds`, `customer_quotes`, `quote_items`.
+- Functions `get_held_quantity`, `reserve_stock`, `release_hold`, `deduct_stock` (my draft).
+- `check_stock` no longer returns `held` / `available`; `get_delivery_date` uses `stock`.
+- The expiry job, accept/reject, copying accepted quotes to history.
+
+**Tools, and the starter helper each one uses:**
+| Agent | Tool | Helper | Status |
+|---|---|---|---|
+| Inventory | `check_stock` | `get_stock_level` | done |
+| Inventory | `get_inventory_snapshot` | `get_all_inventory` | to build |
+| Inventory | `list_carried_items` | — | done |
+| Inventory | `get_delivery_date` | `get_supplier_delivery_date` | done |
+| Inventory | `restock_if_needed` | `create_transaction`, `get_cash_balance` | done |
+| Quote | `search_past_quotes` | `search_quote_history` | to build |
+| Quote | `calculate_quote` | — | done |
+| Sales | `create_order` | `create_transaction` | to build |
+| Sales | `get_financial_summary` | `generate_financial_report` | to build |
+
+**Future improvements (for the report):**
+- 3-day stock holds, so two customers can't be quoted the same sheets.
+- Accept/reject with quote expiry and an expiry job.
+- Separate per-item quote lines (`quote_items`) so the sale uses exactly the quoted prices.
+- Record restocks on the supplier's arrival date instead of today.
+
+**Next step:**
+- Build the 4 small tools left, then add `@tool` and build the agents.
