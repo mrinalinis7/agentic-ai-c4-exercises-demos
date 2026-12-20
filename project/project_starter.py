@@ -4,10 +4,25 @@ import os
 import time
 import dotenv
 import ast
+import openai
 from sqlalchemy.sql import text
 from datetime import datetime, timedelta
 from typing import Dict, List, Union
 from sqlalchemy import create_engine, Engine
+from smolagents import (
+    ToolCallingAgent,
+    OpenAIServerModel,
+    tool,
+)
+# Note: Make sure to set up your .env file with your API key before running
+dotenv.load_dotenv(dotenv_path='../.env')
+openai_api_key = os.getenv('UDACITY_OPENAI_API_KEY')
+
+model = OpenAIServerModel(
+    model_id='gpt-4o-mini',
+    api_base='https://openai.vocareum.com/v1',
+    api_key=openai_api_key,
+)
 
 # Create an SQLite database
 db_engine = create_engine("sqlite:///munder_difflin.db")
@@ -161,6 +176,54 @@ def init_database(db_engine: Engine, seed: int = 137) -> Engine:
             "transaction_date": [],  # ISO-formatted date
         })
         transactions_schema.to_sql("transactions", db_engine, if_exists="replace", index=False)
+
+        # ----------------------------
+        # 1b. Create an empty 'holds' table (our addition)
+        #     One hold_id per quote, one row per item we could set aside.
+        # ----------------------------
+        holds_schema = pd.DataFrame({
+            "hold_id": [],
+            "item_name": [],
+            "quantity": [],
+            "hold_date": [],   # day the hold was made (YYYY-MM-DD)
+            "hold_until": [],  # hold_date + 3 days
+            "status": [],      # 'active', 'released' or 'sold'
+        })
+        holds_schema.to_sql("holds", db_engine, if_exists="replace", index=False)
+
+        # ----------------------------
+        # 1c. Create an empty 'customer_quotes' table (our addition)
+        #     One quote_id per quote, one row per quote.
+        # ----------------------------
+        customer_quotes_schema = pd.DataFrame({
+            "quote_id": [], #its own ID (101, 102, ...)
+            "customer_id": [],
+            "request_text": [],
+            "hold_id": [],   
+            "delivery_date": [],  # YYYY-MM-DD
+            "quote_date": [], # YYYY-MM-DD
+            "quote_explanation": [],
+            "job_type": [], # e.g., 'event manager', 'school board resouorce manager', 'restaurant manager'
+            "order_size": [], # e.g., "small", "medium", "large"
+            "event_type": [], # e.g., 'meeting', 'festival', 'concert', 'assembly', 'performance', 'party'
+            "expiry_date": [], #Quote expiry date (3 days after quote_date)
+            "total_amount": [],
+            "status": [] #`pending` (sent, waiting for reply) / `accepted` / `rejected` / `expired`
+        })
+        customer_quotes_schema.to_sql("customer_quotes", db_engine, if_exists="replace", index=False)
+
+        # ----------------------------
+        # 1d. Create an empty 'quote_items' table (our addition)
+        # Multiple lines per Quote.
+        # The table is required to record the price per item and quantity for each quote.
+        # ----------------------------
+        quote_items_schema = pd.DataFrame({
+            "quote_id": [], #its own ID (101, 102, ...)
+            "item_name": [],
+            "quantity": [],
+            "qty_price": [] # total price for this line after discount
+        })
+        quote_items_schema.to_sql("quote_items", db_engine, if_exists="replace", index=False)
 
         # Set a consistent starting date
         initial_date = datetime(2025, 1, 1).isoformat()
@@ -598,22 +661,353 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 
 # Tools for inventory agent
 
+#Check current stock levels for a specific item and date
+def check_stock(item_name: str, as_of_date: str) -> dict:
+    """
+    Check whether we carry an item and how many units are free to sell on a date.
+
+    Args:
+        item_name: Exact item name as in the inventory table, e.g. "A4 paper".
+        as_of_date: Date in YYYY-MM-DD format. Only transactions on or before it count.
+
+    Returns:
+        A dict with keys item_name, status ("not_carried", "out_of_stock" or "in_stock"),
+        stock (units on the shelf), held (units on hold for other quotes) and
+        available (stock minus held). Numbers are None when the item is not carried.
+    """
+    # Step 1: do we carry this item at all?
+    carried = pd.read_sql(
+        "SELECT item_name FROM inventory WHERE item_name = :item_name",
+        db_engine,
+        params={"item_name": item_name},
+    )
+    if carried.empty:
+        return {"item_name": item_name, "status": "not_carried",
+                "stock": None, "held": None, "available": None}
+
+    # Step 2: how many on that date? (calculated from the transactions ledger)
+    stock = int(get_stock_level(item_name, as_of_date)["current_stock"].iloc[0])
+
+    # Step 3: how many of those are already on hold for other quotes?
+    held = get_held_quantity(item_name, as_of_date)
+    available = max(stock - held, 0)
+
+    # Step 4: label the result (based on what is free, not what is on the shelf)
+    status = "in_stock" if available > 0 else "out_of_stock"
+    return {"item_name": item_name, "status": status,
+            "stock": stock, "held": held, "available": available}
+# List all items we carry with their category and unit_price
+def list_carried_items() -> list:
+    """
+    List all items we carry with their category and unit_price.
+
+    Returns:
+        A list of dicts, one per item, with keys item_name, category and unit_price.
+    """
+    items = pd.read_sql("select item_name, category, unit_price from inventory", db_engine)
+    return items.to_dict(orient="records")
+#Get Delivery date for a stock order based on the quantity, current date and needed_by date
+def get_delivery_date(item_name: str, request_date: str, quantity: int, needed_by:str) -> dict:
+    """
+    Get the estimated delivery date for a stock order based on the quantity, current date and needed_by date.
+
+    Args:
+        item_name: Exact item name as in the inventory table, e.g. "A4 paper".
+        request_date: The day the customer sent the request (YYYY-MM-DD). Counting starts here.
+        quantity: Number of units the customer wants.
+        needed_by: The day the customer needs the order delivered (YYYY-MM-DD).
+
+    Returns:
+        A dict with keys item_name, delivery_date (YYYY-MM-DD) and late
+        (True if delivery_date is after needed_by). Both are None if the item is not carried.
+    """
+    stock_info = check_stock(item_name, request_date)
+
+    if stock_info["status"] != "not_carried":
+        shortfall = max(quantity - stock_info["available"], 0)
+        if shortfall > 0:
+            delivery_date = get_supplier_delivery_date(request_date, shortfall)
+        else:
+            delivery_date = request_date
+        late = delivery_date > needed_by
+        return {"item_name": item_name, "delivery_date": delivery_date, "late": late}
+    else:
+        return {"item_name": item_name, "delivery_date": None, "late": None}
+#Get the total quantity of an item that is on active hold on a specific date
+def get_held_quantity(item_name: str, as_of_date: str) -> int:
+    """
+    Total units of an item that are on active hold on a date.
+
+    A hold counts if its status is 'active' and the date falls between
+    hold_date and hold_until (both included).
+    """
+    result = pd.read_sql(
+        """
+        SELECT COALESCE(SUM(quantity), 0) AS held
+        FROM holds
+        WHERE item_name = :item_name
+          AND status = 'active'
+          AND hold_date <= :as_of_date
+          AND hold_until >= :as_of_date
+        """,
+        db_engine,
+        params={"item_name": item_name, "as_of_date": as_of_date},
+    )
+    return int(result["held"].iloc[0])
+# Reserver stock for a quote, putting it on hold for 3 days. Only holds what is available, never more.
+def reserve_stock(items: list, request_date: str) -> dict:
+    """
+    Put stock on hold for one quote for 3 days. Holds only what is available, never more.
+
+    Args:
+        items: List of dicts, each with keys item_name (exact name) and quantity,
+            e.g. [{"item_name": "A4 paper", "quantity": 200}].
+        request_date: The day the customer sent the request (YYYY-MM-DD). The hold starts here.
+
+    Returns:
+        A dict with hold_id (None if nothing could be held), hold_until (YYYY-MM-DD),
+        and items: a list with item_name, requested and held for each item.
+    """
+    # Step 1: next hold ID = biggest existing ID + 1 (or 1 if there are none yet)
+    result = pd.read_sql("SELECT COALESCE(MAX(hold_id), 0) AS max_id FROM holds", db_engine)
+    hold_id = int(result["max_id"].iloc[0]) + 1
+
+    # Step 2: the hold ends 3 days after it starts
+    start = datetime.fromisoformat(request_date)
+    hold_until = (start + timedelta(days=3)).strftime("%Y-%m-%d")
+
+    # Step 3: for each item, hold what is free (never more than that)
+    rows = []      # what we will save in the holds table
+    summary = []   # what we report back
+    for item in items:
+        info = check_stock(item["item_name"], request_date)
+        free = info["available"] or 0          # None (not carried) counts as 0
+        to_hold = min(item["quantity"], free)
+        summary.append({"item_name": item["item_name"],
+                        "requested": item["quantity"], "held": to_hold})
+        if to_hold > 0:
+            rows.append({"hold_id": hold_id, "item_name": item["item_name"],
+                         "quantity": to_hold, "hold_date": request_date,
+                         "hold_until": hold_until, "status": "active"})
+
+    # Step 4: nothing could be held -> no hold ID
+    if not rows:
+        return {"hold_id": None, "hold_until": None, "items": summary}
+
+    # Step 5: save one row per item we could hold, all sharing the same hold_id
+    pd.DataFrame(rows).to_sql("holds", db_engine, if_exists="append", index=False)
+    return {"hold_id": hold_id, "hold_until": hold_until, "items": summary}
+
+# Buy more of an item when it falls below its minimum level, without letting cash go negative.
+def restock_if_needed(item_name: str, date: str) -> dict:
+    """
+    Buy more of an item from the supplier if its stock is below the minimum level.
+    Orders back up to 2 x min_stock_level if cash allows, otherwise only up to the
+    minimum. Never lets cash go negative.
+
+    Args:
+        item_name: Exact item name as in the inventory table, e.g. "A4 paper".
+        date: Today's date (YYYY-MM-DD).
+
+    Returns:
+        A dict with item_name, action ("not_carried", "not_needed", "restocked" or
+        "not_enough_cash"), units_ordered, cost and arrival_date (YYYY-MM-DD, or None).
+    """
+    # Step 1: look up the item's price and minimum level in the catalog
+    item = pd.read_sql(
+        "SELECT unit_price, min_stock_level FROM inventory WHERE item_name = :item_name",
+        db_engine,
+        params={"item_name": item_name},
+    )
+    if item.empty:
+        return {"item_name": item_name, "action": "not_carried",
+                "units_ordered": 0, "cost": 0.0, "arrival_date": None}
+    unit_price = float(item["unit_price"].iloc[0])
+    min_level = int(item["min_stock_level"].iloc[0])
+
+    # Step 2: is stock below the minimum?
+    stock = check_stock(item_name, date)["stock"]
+    if stock >= min_level:
+        return {"item_name": item_name, "action": "not_needed",
+                "units_ordered": 0, "cost": 0.0, "arrival_date": None}
+
+    # Step 3: back to target (2 x min) if we can afford it, else just up to the minimum
+    cash = get_cash_balance(date)
+    target_units = 2 * min_level - stock
+    min_units = min_level - stock
+    if target_units * unit_price <= cash:
+        units = target_units
+    elif min_units * unit_price <= cash:
+        units = min_units
+    else:
+        return {"item_name": item_name, "action": "not_enough_cash",
+                "units_ordered": 0, "cost": 0.0, "arrival_date": None}
+
+    # Step 4: record the purchase (stock up, cash down)
+    cost = round(units * unit_price, 2)
+    create_transaction(item_name, "stock_orders", units, cost, date)
+    arrival_date = get_supplier_delivery_date(date, units)
+    return {"item_name": item_name, "action": "restocked",
+            "units_ordered": units, "cost": cost, "arrival_date": arrival_date}
+
+# When stock is sold, update holds table with status as 'sold'
+#  and record a transaction with sale price. Get sale prices from Quotes table using Quote ID.
+def deduct_stock(quote_id: int, date: str) -> None:
+    """
+    Update holds table with status as 'sold' for the hold id.
+    Record transaction in transactions table with sale amount.
+
+    Args:
+        quote_id: The ID of the quote for which to deduct stock.
+        date: The date of the sale (YYYY-MM-DD).
+    Returns:
+        None. Updates the database tables directly."""
+    result = pd.read_sql(
+        "SELECT hold_id FROM holds WHERE hold_id = :quote_id AND status = 'active'",
+        db_engine,
+        params={"quote_id": quote_id},
+    )
+    if not result.empty:
+        hold_id = result["hold_id"].iloc[0]
+        # Update holds table to mark as sold
+        with db_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE holds SET status = 'sold' WHERE hold_id = :hold_id"),
+                {"hold_id": hold_id},
+            )
+        # Get sale price from quotes table
+        sale_price_result = pd.read_sql(
+            "SELECT total_amount FROM quotes WHERE request_id = :quote_id",
+            db_engine,
+            params={"quote_id": quote_id},
+        )
+        if not sale_price_result.empty:
+            sale_price = sale_price_result["total_amount"].iloc[0]
+            # Record transaction in transactions table
+            create_transaction(
+                item_name=None,  # Sale of multiple items, so item_name is None
+                transaction_type="sales",
+                quantity=None,  # Quantity is not tracked here
+                price=sale_price,
+                date=date,
+            )
+
+
+
+#Release a hold, changing its status to 'released' so that the stock is free again.
+def release_hold(hold_id: int) -> dict:
+    """
+    Release a hold, changing its status to 'released' so that the stock is free again.
+
+    Args:
+        hold_id: The ID of the hold to release.
+    """
+    with db_engine.begin() as conn:
+        result = conn.execute(
+            text("UPDATE holds SET status = 'released' "
+                 "WHERE hold_id = :hold_id AND status = 'active'"),
+            {"hold_id": hold_id},
+        )
+    return {"hold_id": hold_id, "released_rows": result.rowcount}
 
 # Tools for quoting agent
 
+MAX_DISCOUNT = 0.15  # guardrail: never quote more than 15% off the catalog price
+
+# Price a quote: the LLM picks the discount rate, this function does all the maths.
+def calculate_quote(items: list, discount_rate: float) -> dict:
+    """
+    Price a quote from catalog prices and a discount rate. Discounts above 15% are capped.
+
+    Args:
+        items: List of dicts, each with keys item_name (exact name) and quantity,
+            e.g. [{"item_name": "A4 paper", "quantity": 200}].
+        discount_rate: Discount as a fraction, e.g. 0.10 for 10%. Values above 1 are read
+            as percentages (10 means 10%).
+
+    Returns:
+        A dict with discount_requested, discount_applied, capped (True if the discount
+        was reduced to the 15% limit), lines (item_name, quantity, unit_price, qty_price
+        for each item we carry), not_carried (names we could not price) and total.
+    """
+    # Step 1: tidy the discount: 10 -> 0.10, never below 0, never above the limit
+    requested = discount_rate / 100 if discount_rate > 1 else discount_rate
+    applied = min(max(requested, 0.0), MAX_DISCOUNT)
+    capped = requested > MAX_DISCOUNT
+
+    # Step 2: price each item from the catalog
+    lines = []
+    not_carried = []
+    for item in items:
+        row = pd.read_sql(
+            "SELECT unit_price FROM inventory WHERE item_name = :item_name",
+            db_engine,
+            params={"item_name": item["item_name"]},
+        )
+        if row.empty:
+            not_carried.append(item["item_name"])
+            continue
+        unit_price = float(row["unit_price"].iloc[0])
+        qty_price = round(item["quantity"] * unit_price * (1 - applied), 2)
+        lines.append({"item_name": item["item_name"], "quantity": item["quantity"],
+                      "unit_price": unit_price, "qty_price": qty_price})
+
+    # Step 3: the total is the sum of the lines, so they always add up
+    total = round(sum(line["qty_price"] for line in lines), 2)
+    return {"discount_requested": requested, "discount_applied": applied,
+            "capped": capped, "lines": lines, "not_carried": not_carried, "total": total}
 
 # Tools for ordering agent
+
 
 
 # Set up your agents and create an orchestration agent that will manage them.
 
 
+
+class Orchestrator(ToolCallingAgent):
+    """
+    The Orchestrator agent coordinates the flow of information and tasks between the Inventory, Quoting, and Ordering agents.
+
+    It receives customer requests, determines which agent(s) should handle the request, and manages the overall process to ensure
+    that inventory levels are checked, quotes are generated, and orders are placed as needed.
+    """
+
+    def __init__(self, model):
+        super().__init__(model=model)
+        # Initialize your sub-agents here (InventoryAgent, QuotingAgent, OrderingAgent)
+        # self.inventory_agent = InventoryAgent(model)
+        # self.quoting_agent = QuotingAgent(model)
+        # self.ordering_agent = OrderingAgent(model)
+
+    def handle_request(self, request: str) -> str:
+        """
+        Main method to process a customer request.
+
+        Args:
+            request (str): The customer request string.
+
+        Returns:
+            str: The response generated by the appropriate agent(s).
+        """
+        # Implement logic to determine which agent(s) to call based on the request
+        # For example:
+        # if "quote" in request.lower():
+        #     return self.quoting_agent.generate_quote(request)
+        # elif "order" in request.lower():
+        #     return self.ordering_agent.place_order(request)
+        # else:
+        #     return "Request type not recognized."
+        
+        pass  # Replace with actual implementation
+
+    
 # Run your test scenarios by writing them here. Make sure to keep track of them.
 
 def run_test_scenarios():
     
     print("Initializing Database...")
-    init_database()
+    init_database(db_engine)
     try:
         quote_requests_sample = pd.read_csv("quote_requests_sample.csv")
         quote_requests_sample["request_date"] = pd.to_datetime(
@@ -635,6 +1029,9 @@ def run_test_scenarios():
     ############
     ############
     # INITIALIZE YOUR MULTI AGENT SYSTEM HERE
+
+    """Run a demonstration of the Beaver's Choice Paper Company System."""
+    orchestrator = Orchestrator(model) 
     ############
     ############
     ############
