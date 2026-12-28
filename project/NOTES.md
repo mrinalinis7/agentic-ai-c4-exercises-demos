@@ -319,7 +319,7 @@
 | Agent | Tool | Helper | Status |
 |---|---|---|---|
 | Inventory | `check_stock` | `get_stock_level` | done |
-| Inventory | `get_inventory_snapshot` | `get_all_inventory` | to build |
+| Inventory | `get_inventory_snapshot` | `get_all_inventory` | done (2026-12-29) |
 | Inventory | `list_carried_items` | — | done |
 | Inventory | `get_delivery_date` | `get_supplier_delivery_date` | done |
 | Inventory | `restock_if_needed` | `create_transaction`, `get_cash_balance` | done |
@@ -336,3 +336,59 @@
 
 **Next step:**
 - Build the 4 small tools left, then add `@tool` and build the agents.
+
+---
+
+## Session 2026-12-29
+**What we did:**
+- Fixed and tested `get_inventory_snapshot(as_of_date)`. It returns
+  `{"as_of_date": ..., "items": [{"item_name": ..., "stock": <int>}, ...]}` and leaves out
+  items with zero stock. VS Code's first draft crashed (`.iterrows()` on a dict) and added
+  fields we don't need.
+- Added `test_get_inventory_snapshot` to `test_tools.py`; all 7 tests pass. Sample output:
+  18 items on Apr 1; after selling all 272 A4 on Apr 2, A4 is gone from the snapshot and
+  `check_stock` says `out_of_stock`.
+
+**Decisions made and why:**
+- **Snapshot returns only in-stock items.** Why: `check_stock` already tells "out of stock"
+  from "not carried", so the snapshot only answers "what can I sell right now?".
+- **No prices or stock value in the snapshot.** Why: Inventory doesn't own pricing (Quote
+  does), and stock value will come from Sales' `get_financial_summary`
+  (`generate_financial_report`). One owner per fact.
+- **Return the date with the items (option b).** Why: stock depends on the date, so the LLM
+  always knows which day the numbers are for.
+- **The system is a hybrid: a workflow at the top, agents inside.**
+  - The Orchestrator is plain Python that runs the fixed steps in order (Inventory → Quote →
+    Sales → restock → reply). The LLM is used only to read the request (step 1) and write
+    the reply (step 9).
+  - Inventory, Quote and Sales are smolagents `ToolCallingAgent`s that choose their own tools.
+  - Why: the flow is already fixed, guardrails belong in code, and it is predictable and
+    testable.
+  - Rejected: Orchestrator as an LLM agent with the workers as managed agents (it could skip
+    or reorder steps, e.g. sell without checking stock).
+
+**New terms learned:** (add to the glossary)
+- Workflow: code decides the order of steps.
+- Agent: an LLM decides the next step in a loop (pick a tool, read the result, decide again).
+- `ToolCallingAgent`: the smolagents class that runs that loop.
+- Managed agents: agents handed to another agent so it can call them like tools.
+- Dict comprehension: `{k: v for ... in ...}` builds a dictionary in one line.
+- `isinstance(x, int)`: asks "is x a whole number?".
+- Autocomplete is fine, but treat its code as someone else's draft: check every line.
+
+**I should be able to explain:**
+- Why the snapshot exists: vague requests ("whatever you have"), offering in-stock
+  substitutes, and the rubric's use of `get_all_inventory`.
+- How it differs from `list_carried_items` (what we *sell*) and `check_stock` (how many of
+  *one* item).
+- Why the first draft crashed: `get_all_inventory` returns a dict, not a DataFrame.
+- Workflow vs agent, with a paper example.
+
+**Open questions / confusions:**
+- The starter `Orchestrator(ToolCallingAgent)` skeleton (`project_starter.py:805`) will be
+  replaced by plain Python at build step 4. If the rubric strictly requires an orchestrator
+  *agent*, revisit.
+
+**Next step:**
+- I fix the `get_inventory_snapshot` docstring (it still mentions value), and Claude reviews it.
+- Then `search_past_quotes`.

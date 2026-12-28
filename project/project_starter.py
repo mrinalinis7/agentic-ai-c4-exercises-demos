@@ -464,7 +464,6 @@ def get_cash_balance(as_of_date: Union[str, datetime]) -> float:
         print(f"Error getting cash balance: {e}")
         return 0.0
 
-
 def generate_financial_report(as_of_date: Union[str, datetime]) -> Dict:
     """
     Generate a complete financial report for the company as of a specific date.
@@ -534,7 +533,6 @@ def generate_financial_report(as_of_date: Union[str, datetime]) -> Dict:
         "inventory_summary": inventory_summary,
         "top_selling_products": top_selling_products,
     }
-
 
 def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
     """
@@ -731,6 +729,24 @@ def restock_if_needed(item_name: str, date: str) -> dict:
     return {"item_name": item_name, "action": "restocked",
             "units_ordered": units, "cost": cost, "arrival_date": arrival_date}
 
+
+def get_inventory_snapshot(as_of_date: str) -> dict:
+    """
+    Get a snapshot of all items we carry with their stock levels as of a specific date.
+
+    Args:
+        as_of_date: Date in YYYY-MM-DD format. Only transactions on or before it count.
+
+    Returns:
+        A dict with keys as_of_date and items (list of dicts), where each item dict has keys item_name, stock.
+    """
+    snapshot= get_all_inventory(as_of_date)
+        
+    items = []
+    for name, stock in snapshot.items():
+        items.append({"item_name": name, "stock": int(stock)})
+        
+    return {"as_of_date": as_of_date, "items": items}
 # Tools for quoting agent
 
 MAX_DISCOUNT = 0.15  # guardrail: never quote more than 15% off the catalog price

@@ -166,6 +166,35 @@ def test_calculate_quote():
     print("All checks passed.")
 
 
+def test_get_inventory_snapshot():
+    """All in-stock items in one call; an item sold out drops out of the list."""
+    print("\n=== Test: get_inventory_snapshot ===")
+    from project_starter import get_inventory_snapshot
+    init_database(db_engine)
+
+    # Case 1: fresh database on Apr 1 -> 18 items, whole-number stock, date included
+    snap = get_inventory_snapshot("2025-04-01")
+    stock_by_name = {item["item_name"]: item["stock"] for item in snap["items"]}
+    print("as_of_date:", snap["as_of_date"], "| items:", len(snap["items"]))
+    print("First item:", snap["items"][0])
+    assert snap["as_of_date"] == "2025-04-01"
+    assert len(snap["items"]) == 18
+    assert stock_by_name["A4 paper"] == 272
+    assert isinstance(stock_by_name["A4 paper"], int)   # 272, not 272.0
+
+    # Case 2: sell all 272 A4 on Apr 2
+    create_transaction("A4 paper", "sales", 272, 13.60, "2025-04-02")
+    before = [item["item_name"] for item in get_inventory_snapshot("2025-04-01")["items"]]
+    after = [item["item_name"] for item in get_inventory_snapshot("2025-04-02")["items"]]
+    print("A4 in snapshot on Apr 1:", "A4 paper" in before)
+    print("A4 in snapshot on Apr 2:", "A4 paper" in after)
+    print("check_stock on Apr 2:", check_stock("A4 paper", "2025-04-02"))
+    assert "A4 paper" in before
+    assert "A4 paper" not in after
+    assert check_stock("A4 paper", "2025-04-02")["status"] == "out_of_stock"
+    print("All checks passed.")
+
+
 if __name__ == "__main__":
     test_database_setup()
     test_check_stock()
@@ -173,3 +202,4 @@ if __name__ == "__main__":
     test_get_delivery_date()
     test_restock_if_needed()
     test_calculate_quote()
+    test_get_inventory_snapshot()
